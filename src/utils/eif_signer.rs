@@ -3,7 +3,11 @@ use crate::utils::eif_reader::EifReader;
 use crate::utils::get_pcrs;
 use aws_config::BehaviorVersion;
 use aws_nitro_enclaves_cose::{
-    crypto::kms::KmsKey, crypto::Openssl, header_map::HeaderMap, CoseSign1,
+    crypto::http::{is_http_signing_url, HttpSigningKey},
+    crypto::kms::KmsKey,
+    crypto::Openssl,
+    header_map::HeaderMap,
+    CoseSign1,
 };
 use aws_sdk_kms::client::Client;
 use aws_types::region::Region;
@@ -25,6 +29,9 @@ pub enum SignKey {
 
     // KMS signer implementation from Cose library
     KmsKey(Arc<KmsKey>),
+
+    // HTTP signing key for external signing services
+    HttpKey(Arc<HttpSigningKey>),
 }
 
 // Signing key details
@@ -35,10 +42,21 @@ enum SignKeyInfo {
 
     // KMS key details
     KmsKeyInfo { id: String, region: Option<String> },
+
+    // HTTP signing endpoint URL
+    HttpKeyInfo { url: String },
 }
 
 impl SignKeyInfo {
     pub fn new(key_location: &str) -> Result<Self, String> {
+        // Check for HTTP signing URL first
+        if is_http_signing_url(key_location) {
+            return Ok(SignKeyInfo::HttpKeyInfo {
+                url: key_location.to_string(),
+            });
+        }
+
+        // Check for KMS ARN
         match parse_kms_arn(key_location) {
             Some((region, key_id)) => Ok(SignKeyInfo::KmsKeyInfo {
                 id: key_id,
@@ -127,6 +145,12 @@ impl SignKeyData {
                 let key = runtime.block_on(act)?;
                 SignKey::KmsKey(Arc::new(key))
             }
+            SignKeyInfo::HttpKeyInfo { url } => {
+                // Create HTTP signing key from URL
+                let http_key = HttpSigningKey::new(url)
+                    .map_err(|e| format!("Failed to create HTTP signing key: {}", e))?;
+                SignKey::HttpKey(Arc::new(http_key))
+            }
         };
 
         Ok(SignKeyData { cert, key })
@@ -166,6 +190,11 @@ impl EifSigner {
                     .await
                     .map_err(|e| format!("Task join error: {}", e))?
                 })?
+            }
+            SignKey::HttpKey(key) => {
+                // HTTP signing uses the HttpSigningKey which implements SigningPrivateKey
+                CoseSign1::new::<Openssl>(payload, &HeaderMap::new(), key.as_ref())
+                    .map_err(|e| format!("Failed to create CoseSign1 with HTTP key: {}", e))?
             }
         };
 
